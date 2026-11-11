@@ -1,12 +1,7 @@
 package svc
 
 import (
-	"context"
-	"fmt"
-	"time"
-
 	"github.com/redis/go-redis/v9"
-	"github.com/zeromicro/go-zero/core/logx"
 	"gorm.io/gorm"
 
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/config"
@@ -14,7 +9,6 @@ import (
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq/outbox"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/notification"
 	"github.com/ve-weiyi/blog-cloud/infra/messaging/dbnotify"
-	"github.com/ve-weiyi/blog-cloud/infra/messaging/notifyx"
 	"github.com/ve-weiyi/blog-cloud/infra/store/otpx"
 	"github.com/ve-weiyi/blog-cloud/infra/store/storex"
 	"github.com/ve-weiyi/blog-cloud/model"
@@ -57,8 +51,8 @@ type ServiceContext struct {
 	TCategoryModel     model.TCategoryModel
 	TTagModel          model.TTagModel
 	TArticleTagModel   model.TArticleTagModel
-	TArticleChunkModel model.TArticleChunkModel
-	TLikeModel         model.TLikeModel
+	TArticleChunkModel model.TArticleChunkModelExt
+	TLikeModel         model.TLikeModelExt
 
 	// message models
 	TChatModel    model.TChatModel
@@ -156,8 +150,8 @@ func NewServiceContext(c config.Config) *ServiceContext {
 		TCategoryModel:     model.NewTCategoryModel(db),
 		TTagModel:          model.NewTTagModel(db),
 		TArticleTagModel:   model.NewTArticleTagModel(db),
-		TArticleChunkModel: model.NewTArticleChunkModel(db),
-		TLikeModel:         model.NewTLikeModel(db),
+		TArticleChunkModel: model.NewTArticleChunkModelExt(db),
+		TLikeModel:         model.NewTLikeModelExt(db),
 		// message models
 		TChatModel:    model.NewTChatModel(db),
 		TCommentModel: model.NewTCommentModel(db),
@@ -197,7 +191,8 @@ func NewServiceContext(c config.Config) *ServiceContext {
 		Announcements:        svc.TAnnouncementModel,
 		Users:                svc.TUserModel,
 		Comments:             svc.TCommentModel,
-		Outbox:               svc.Outbox,
+		Outbox:               fanoutEnqueuer{outbox: svc.Outbox},
+		EmailSender:          notifyEmailSender{deliver: svc.EmailDeliver},
 		Notifier:             notifySignaler{rdb: rds},
 		AnnouncementNotifier: notifySignaler{rdb: rds},
 		UnsubscribeSecret:    c.NotifyConf.UnsubscribeSecret,
@@ -223,61 +218,4 @@ func (s *ServiceContext) Close() {
 			_ = db.Close()
 		}
 	}
-}
-
-// notifySignaler 把扇出写入的收件人变成实时信号。
-//
-// 按收件人逐条发布：信号只到达持有该用户的实例，不向全站在线连接广播。
-// 发布失败只记日志——推送是加速器，丢了由客户端定时对账兜底。
-type notifySignaler struct {
-	rdb *redis.Client
-}
-
-func (n notifySignaler) NotifyChanged(ctx context.Context, recipients []string) {
-	for _, uid := range recipients {
-		if err := notifyx.PublishToUser(ctx, n.rdb, uid); err != nil {
-			logx.Errorf("通知信号发送失败: user=%s err=%v", uid, err)
-		}
-	}
-}
-
-// NotifyAnnouncement 广播公告状态变化，管理端各实例订阅后刷新列表。
-func (n notifySignaler) NotifyAnnouncement(ctx context.Context, published bool, id int64, title, category, level string, at time.Time) {
-	eventType := notifyx.EventAnnouncementPublished
-	if !published {
-		eventType = notifyx.EventAnnouncementRevoked
-	}
-
-	if err := notifyx.Publish(ctx, n.rdb, notifyx.Event{
-		Type:           eventType,
-		AnnouncementId: id,
-		Title:          title,
-		Category:       category,
-		Level:          level,
-		PublishedAt:    at.Unix(),
-	}); err != nil {
-		logx.Errorf("公告状态广播失败: id=%d published=%v err=%v", id, published, err)
-	}
-}
-
-// notifyEmailSender 把邮件通道适配到通知投递。
-type notifyEmailSender struct {
-	deliver emailx.IEmailDeliver
-}
-
-func (n notifyEmailSender) SendEmail(_ context.Context, to, subject, content string) error {
-	if n.deliver == nil {
-		return fmt.Errorf("notification: email channel is not configured")
-	}
-	return n.deliver.DeliveryEmail(&emailx.EmailMessage{
-		To:      []string{to},
-		CC:      []string{},
-		Subject: subject,
-		Content: content,
-	})
-}
-
-// NotifyEmailSender 返回通知投递使用的邮件通道。
-func (s *ServiceContext) NotifyEmailSender() notification.EmailSender {
-	return notifyEmailSender{deliver: s.EmailDeliver}
 }

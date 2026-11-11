@@ -18,7 +18,7 @@ type (
 
 	// 表字段定义
 	TAiMessage struct {
-		Id               int64     `gorm:"column:id;type:bigint;primaryKey;autoIncrement:true;comment:主键" json:"id"`                                     // 主键
+		Id               int64     `gorm:"column:id;type:bigint;primaryKey;autoIncrement:true;index:idx_session,priority:2;comment:主键" json:"id"`        // 主键
 		SessionId        int64     `gorm:"column:session_id;type:bigint;not null;index:idx_session,priority:1;default:0;comment:会话id" json:"session_id"` // 会话id
 		Role             string    `gorm:"column:role;type:varchar(16);not null;default:'';comment:角色：user/assistant" json:"role"`                       // 角色：user/assistant
 		Content          string    `gorm:"column:content;type:longtext;not null;comment:正文" json:"content"`                                              // 正文

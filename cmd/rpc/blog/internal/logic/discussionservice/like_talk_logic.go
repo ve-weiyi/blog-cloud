@@ -44,7 +44,7 @@ func (l *LikeTalkLogic) LikeTalk(in *discussionrpc.LikeTalkRequest) (*discussion
 
 	var changed bool
 	err = l.svcCtx.GormDB.WithContext(l.ctx).Transaction(func(tx *gorm.DB) error {
-		ok, err := l.svcCtx.TLikeModel.WithTx(tx).Like(l.ctx, enums.LikeTargetTalk, in.Id, uid)
+		ok, err := l.svcCtx.TLikeModel.WithTxExt(tx).Like(l.ctx, enums.LikeTargetTalk, in.Id, uid)
 		if err != nil {
 			return err
 		}

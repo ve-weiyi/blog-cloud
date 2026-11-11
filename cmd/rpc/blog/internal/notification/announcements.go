@@ -8,7 +8,6 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq"
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 )
 
@@ -167,11 +166,7 @@ func (s *Service) RedeliverEvent(ctx context.Context, id int64) error {
 			return fmt.Errorf("notification: reset event: %w", err)
 		}
 
-		msg, err := mq.FanoutMessage.Message(&mq.NotificationFanoutEvent{EventID: id})
-		if err != nil {
-			return fmt.Errorf("notification: build fanout wakeup: %w", err)
-		}
-		if err := s.outbox.Enqueue(ctx, tx, msg); err != nil {
+		if err := s.outbox.EnqueueFanout(ctx, tx, id); err != nil {
 			return fmt.Errorf("notification: enqueue fanout wakeup: %w", err)
 		}
 		return nil

@@ -9,12 +9,14 @@ import (
 
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 	"github.com/ve-weiyi/blog-cloud/model"
-	"github.com/ve-weiyi/vkit/adapter/mqx"
 )
 
-// Enqueuer 把唤醒消息写入发件箱。与业务写入同事务，保证「库里有事件，消息才会发」。
-type Enqueuer interface {
-	Enqueue(ctx context.Context, tx *gorm.DB, msg mqx.Message) error
+// FanoutEnqueuer 把「事件待扇出」的唤醒消息写入发件箱。
+//
+// 与业务写入同事务，保证「库里有事件，消息才会发」。消息构造属于传输层，
+// 由装配方提供 —— 领域只声明要唤醒哪个事件。
+type FanoutEnqueuer interface {
+	EnqueueFanout(ctx context.Context, tx *gorm.DB, eventID int64) error
 }
 
 // Notifier 在条目写入后发出实时信号。为 nil 时跳过 —— 关掉实时通道，功能仍然正确。
@@ -71,8 +73,9 @@ type Deps struct {
 	Announcements model.TAnnouncementModel
 	Users         model.TUserModel
 	Comments      model.TCommentModel
-	Outbox        Enqueuer
-	Notifier      Notifier // 可为 nil：不注入时只写库，不发实时信号
+	Outbox        FanoutEnqueuer
+	EmailSender   EmailSender // 外部邮件通道，投递循环使用
+	Notifier      Notifier    // 可为 nil：不注入时只写库，不发实时信号
 
 	AnnouncementNotifier AnnouncementNotifier // 可为 nil：不注入时管理端列表只能手动刷新
 
@@ -92,7 +95,8 @@ type Service struct {
 	announcements model.TAnnouncementModel
 	users         model.TUserModel
 	comments      model.TCommentModel
-	outbox        Enqueuer
+	outbox        FanoutEnqueuer
+	emailSender   EmailSender
 	notifier      Notifier
 
 	announcementNotifier AnnouncementNotifier
@@ -134,6 +138,7 @@ func NewService(d Deps) *Service {
 		users:                d.Users,
 		comments:             d.Comments,
 		outbox:               d.Outbox,
+		emailSender:          d.EmailSender,
 		notifier:             d.Notifier,
 		announcementNotifier: d.AnnouncementNotifier,
 		unsubscribeSecret:    d.UnsubscribeSecret,

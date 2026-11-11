@@ -110,3 +110,33 @@ func TestUpdatePreferences_WritesNonMandatory(t *testing.T) {
 		t.Fatalf("SQL 未按预期执行：%v", err)
 	}
 }
+
+// 整张矩阵一次写入：两格只产生一条 INSERT，中途失败不会留下半套偏好。
+func TestUpdatePreferences_WritesBatchInOneStatement(t *testing.T) {
+	gdb, mock := newMockDB(t)
+
+	mock.ExpectBegin()
+	// 关闭（0）必须原样写入：enabled 的列默认值是 1，零值被替换就永远关不掉
+	mock.ExpectExec(regexp.QuoteMeta("INSERT INTO `t_notification_preference`")).
+		WithArgs("inbox", int64(0), "review", "u1", "email", int64(1), "review", "u1").
+		WillReturnResult(sqlmock.NewResult(2, 2))
+	mock.ExpectCommit()
+
+	mock.ExpectQuery(selectPrefs).
+		WithArgs("u1").
+		WillReturnRows(sqlmock.NewRows([]string{"id", "user_id", "pref_group", "channel", "enabled"}).
+			AddRow(1, "u1", "review", "inbox", 0).
+			AddRow(2, "u1", "review", "email", 0))
+
+	svc := notification.NewService(notification.Deps{DB: gdb, Preferences: model.NewTNotificationPreferenceModel(gdb)})
+	_, err := svc.UpdatePreferences(context.Background(), "u1", []notification.Preference{
+		{Group: "review", Channel: "inbox", Enabled: false},
+		{Group: "review", Channel: "email", Enabled: true},
+	})
+	if err != nil {
+		t.Fatalf("UpdatePreferences: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("两格偏好应合并成一次 INSERT：%v", err)
+	}
+}

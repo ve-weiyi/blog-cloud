@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	// dailyStatsTaskName 任务名，周期日志与 Runner 共用。
+	dailyStatsTaskName = "stats:daily"
 	// dailyStatsCatchUp 启动后的补跑延迟，避开启动流量。
 	dailyStatsCatchUp = 30 * time.Second
 	// dailyStatsBackfillDays 启动时回填的天数，覆盖短期停机。
@@ -57,7 +59,7 @@ func (d *DailyStats) Start() {
 			return
 		case <-timer.C:
 		}
-		Guard("daily-stats", func() {
+		Guard(dailyStatsTaskName, func() {
 			if err := d.runRecent(ctx, dailyStatsBackfillDays); err != nil {
 				logx.WithContext(ctx).Errorf("每日统计补跑失败: %v", err)
 			}
@@ -70,7 +72,7 @@ func (d *DailyStats) Start() {
 				return
 			case <-timer.C:
 			}
-			Guard("daily-stats", func() {
+			Guard(dailyStatsTaskName, func() {
 				if err := d.RunOnce(ctx, time.Now().AddDate(0, 0, -1)); err != nil {
 					logx.WithContext(ctx).Errorf("每日统计失败: %v", err)
 				}
@@ -89,6 +91,11 @@ func (d *DailyStats) Stop(ctx context.Context) {
 	case <-d.done:
 	case <-ctx.Done():
 	}
+}
+
+// Task 返回可注册到 Runner 的后台任务。
+func (d *DailyStats) Task() Task {
+	return Task{Name: dailyStatsTaskName, Start: d.Start, Stop: d.Stop}
 }
 
 // RunOnce 聚合指定自然日的用户指标并写入 t_daily_stats。

@@ -11,7 +11,6 @@ import (
 	"gorm.io/gorm/schema"
 
 	"github.com/ve-weiyi/blog-cloud/model"
-	"github.com/ve-weiyi/vkit/adapter/mqx"
 )
 
 // newSQLMockDB 返回一个不连真实库的 gorm 实例。
@@ -41,7 +40,7 @@ func newSQLMockDB(t *testing.T) (*gorm.DB, sqlmock.Sqlmock) {
 }
 
 // newNotifyService 装配测试用的通知服务；outbox 为 nil 时表示未配置发件箱。
-func newNotifyService(t *testing.T, outbox Enqueuer) (*Service, sqlmock.Sqlmock) {
+func newNotifyService(t *testing.T, outbox FanoutEnqueuer) (*Service, sqlmock.Sqlmock) {
 	t.Helper()
 
 	gdb, mock := newSQLMockDB(t)
@@ -62,14 +61,16 @@ func newNotifyService(t *testing.T, outbox Enqueuer) (*Service, sqlmock.Sqlmock)
 // fakeEnqueuer 记录唤醒消息是否入队；err 非空时模拟入队失败。
 type fakeEnqueuer struct {
 	enqueued int
+	eventIDs []int64
 	err      error
 }
 
-func (e *fakeEnqueuer) Enqueue(_ context.Context, _ *gorm.DB, _ mqx.Message) error {
+func (e *fakeEnqueuer) EnqueueFanout(_ context.Context, _ *gorm.DB, eventID int64) error {
 	if e.err != nil {
 		return e.err
 	}
 	e.enqueued++
+	e.eventIDs = append(e.eventIDs, eventID)
 	return nil
 }
 

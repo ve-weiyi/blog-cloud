@@ -12,6 +12,9 @@ import (
 )
 
 // recipient 是本批的一个收件人及其投递地址。
+//
+// 收件人直接读 t_user：一次批量取出邮箱与手机号，比经 model 取回整行再筛便宜得多。
+// 代价是「status = 正常」这一语义成了对 t_user 的契约依赖，表结构变动时必须同步这里。
 type recipient struct {
 	ID     int64 // 数字主键，仅 all 受众用于游标
 	UserID string

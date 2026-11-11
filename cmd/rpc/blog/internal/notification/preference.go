@@ -52,35 +52,41 @@ func (s *Service) ListPreferences(ctx context.Context, userID string) ([]Prefere
 //
 // 强制分组与未知分组一律忽略：mandatory 由场景目录决定，不能由客户端传参覆盖，
 // 否则「安全通知不可退订」可以被绕过。
+//
+// 整批一次 UPSERT：客户端提交的是一张矩阵，逐格写入在中途失败会留下半套偏好。
 func (s *Service) UpdatePreferences(ctx context.Context, userID string, in []Preference) ([]Preference, error) {
+	rows := make([]map[string]interface{}, 0, len(in))
 	for _, p := range in {
 		info, ok := notify.GroupInfoOf(p.Group)
 		if !ok || info.Mandatory || !slices.Contains(info.Channels, p.Channel) {
 			continue
 		}
-		if err := s.savePreference(ctx, userID, p.Group, p.Channel, p.Enabled); err != nil {
-			return nil, err
+		flag := int64(0)
+		if p.Enabled {
+			flag = 1
+		}
+		rows = append(rows, map[string]interface{}{
+			"user_id":    userID,
+			"pref_group": string(p.Group),
+			"channel":    string(p.Channel),
+			"enabled":    flag,
+		})
+	}
+
+	if len(rows) > 0 {
+		// enabled 的列默认值是 1：用结构体写入时 GORM 会把零值换成默认值，
+		// 关闭偏好就永远写不进去。用 map 写入才能保留显式的 0。
+		if err := s.db.WithContext(ctx).
+			Model(&model.TNotificationPreference{}).
+			Clauses(clause.OnConflict{
+				Columns:   []clause.Column{{Name: "user_id"}, {Name: "pref_group"}, {Name: "channel"}},
+				DoUpdates: clause.AssignmentColumns([]string{"enabled"}),
+			}).
+			Create(&rows).Error; err != nil {
+			return nil, fmt.Errorf("notification: save preferences: %w", err)
 		}
 	}
 	return s.ListPreferences(ctx, userID)
-}
-
-// savePreference 按业务唯一键 UPSERT 一格；并发下的唯一键冲突退化为更新。
-func (s *Service) savePreference(ctx context.Context, userID string, group notify.Group, ch notify.Channel, enabled bool) error {
-	flag := int64(0)
-	if enabled {
-		flag = 1
-	}
-
-	return s.db.WithContext(ctx).Clauses(clause.OnConflict{
-		Columns:   []clause.Column{{Name: "user_id"}, {Name: "pref_group"}, {Name: "channel"}},
-		DoUpdates: clause.Assignments(map[string]interface{}{"enabled": flag}),
-	}).Create(&model.TNotificationPreference{
-		UserId:    userID,
-		PrefGroup: string(group),
-		Channel:   string(ch),
-		Enabled:   flag,
-	}).Error
 }
 
 // cell 是偏好矩阵的一格，用作已存记录的索引键。

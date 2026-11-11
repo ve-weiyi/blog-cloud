@@ -28,7 +28,7 @@ func TestUnsubscribeLink(t *testing.T) {
 	securityScene, _ := notify.Lookup(notify.SceneAccountSecurity)
 
 	secret := strings.Repeat("k", notify.MinSecretLen)
-	configured := &DeliveryWorker{svc: &Service{unsubscribeSecret: secret, siteURL: "https://blog.test/"}}
+	configured := &Service{unsubscribeSecret: secret, siteURL: "https://blog.test/"}
 	if got := configured.unsubscribeLink("u1", commentScene, notify.ChannelEmail); !strings.Contains(got, "https://blog.test/unsubscribe?token=") {
 		t.Fatalf("已配置时应生成链接，得到 %q", got)
 	}
@@ -39,13 +39,13 @@ func TestUnsubscribeLink(t *testing.T) {
 	}
 
 	// 缺配置时宁可不渲染
-	unconfigured := &DeliveryWorker{svc: &Service{}}
+	unconfigured := &Service{}
 	if got := unconfigured.unsubscribeLink("u1", commentScene, notify.ChannelEmail); got != "" {
 		t.Fatalf("缺配置时不应生成链接，得到 %q", got)
 	}
 
 	// 占位值或短口令按未配置处理：猜得出的密钥等于没有密钥
-	short := &DeliveryWorker{svc: &Service{unsubscribeSecret: "CHANGE_ME", siteURL: "https://blog.test/"}}
+	short := &Service{unsubscribeSecret: "CHANGE_ME", siteURL: "https://blog.test/"}
 	if got := short.unsubscribeLink("u1", commentScene, notify.ChannelEmail); got != "" {
 		t.Fatalf("密钥过短时不应生成链接，得到 %q", got)
 	}

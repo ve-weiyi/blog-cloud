@@ -8,7 +8,6 @@ import (
 
 	"gorm.io/gorm"
 
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq"
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 	"github.com/ve-weiyi/blog-cloud/model"
 )
@@ -72,11 +71,7 @@ func (s *Service) Emit(ctx context.Context, tx *gorm.DB, req Request) error {
 		return fmt.Errorf("notification: insert event: %w", err)
 	}
 
-	msg, err := mq.FanoutMessage.Message(&mq.NotificationFanoutEvent{EventID: rec.Id})
-	if err != nil {
-		return fmt.Errorf("notification: build wakeup message: %w", err)
-	}
-	if err := s.outbox.Enqueue(ctx, tx, msg); err != nil {
+	if err := s.outbox.EnqueueFanout(ctx, tx, rec.Id); err != nil {
 		return fmt.Errorf("notification: enqueue wakeup: %w", err)
 	}
 	return nil

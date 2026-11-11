@@ -64,7 +64,7 @@ func (s *GORMStore) Migrate(ctx context.Context) error {
 // Ping 校验 outbox 表可用；失败通常意味着迁移脚本尚未执行。
 func (s *GORMStore) Ping(ctx context.Context) error {
 	if _, err := s.Stats(ctx); err != nil {
-		return fmt.Errorf("outbox unavailable, run protocol/sql/2026-10-26-t_outbox_event.sql: %w", err)
+		return fmt.Errorf("outbox unavailable, run protocol/sql/migrations/2026-10-26-t_outbox_event.sql: %w", err)
 	}
 	return nil
 }

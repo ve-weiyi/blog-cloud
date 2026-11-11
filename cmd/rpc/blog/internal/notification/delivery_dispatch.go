@@ -13,7 +13,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/job"
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 	"github.com/ve-weiyi/blog-cloud/model"
 )
@@ -30,6 +29,8 @@ const (
 	deliveryBaseBackoff = time.Minute
 	// deliveryLease 领取后占用的租约：这段时间内别的实例不会再捞到同一条
 	deliveryLease = 2 * time.Minute
+	// deliveryStuckAfter 待发送记录超过该时长仍未被消费，视为投递链路卡住
+	deliveryStuckAfter = 10 * time.Minute
 )
 
 // EmailSender 是通知域对外部邮件通道的唯一要求。
@@ -37,41 +38,17 @@ type EmailSender interface {
 	SendEmail(ctx context.Context, to, subject, content string) error
 }
 
-// DeliveryWorker 把待发送的投递记录发出去。
+// DrainDeliveries 领取并处理一批投递；每条记录独立成败，不因一条失败中断整批。
 //
-// 投递表本身就是队列：定时领取一批待发送记录，发送后回写状态。
-// 没有 MQ 唤醒也能工作，重试同样由这个循环驱动，不依赖消息重投。
-type DeliveryWorker struct {
-	svc    *Service
-	sender EmailSender
-	loop   *job.Periodic
-}
-
-func NewDeliveryWorker(svc *Service, sender EmailSender, interval time.Duration) *DeliveryWorker {
-	if interval <= 0 {
-		interval = 30 * time.Second
-	}
-	w := &DeliveryWorker{svc: svc, sender: sender}
-	w.loop = job.NewPeriodic("notify-delivery", interval, 0, w.drain)
-	return w
-}
-
-// Start 启动后台循环；重复调用无副作用。
-func (w *DeliveryWorker) Start() {
-	w.loop.Start()
-}
-
-// Stop 停止循环并等待在途批次结束；nil 安全。
-func (w *DeliveryWorker) Stop(ctx context.Context) {
-	if w == nil || w.loop == nil {
+// 投递表本身就是队列：领取一批待发送记录，发送后回写状态。没有 MQ 唤醒也能工作，
+// 重试同样由这个循环驱动，不依赖消息重投。
+func (s *Service) DrainDeliveries(ctx context.Context) {
+	if s.emailSender == nil {
+		logx.WithContext(ctx).Errorf("通知投递未配置邮件通道，跳过本轮")
 		return
 	}
-	w.loop.Stop(ctx)
-}
 
-// drain 领取并处理一批；每条记录独立成败，不因一条失败中断整批。
-func (w *DeliveryWorker) drain(ctx context.Context) {
-	rows, err := w.svc.claimDeliveries(ctx, deliveryClaimBatch, deliveryLease)
+	rows, err := s.claimDeliveries(ctx, deliveryClaimBatch, deliveryLease)
 	if err != nil {
 		// 这批记录的租约到期后自动回队，不会丢；但必须留痕，否则积压时无从查起
 		logx.WithContext(ctx).Errorf("领取投递记录失败: %v", err)
@@ -81,7 +58,7 @@ func (w *DeliveryWorker) drain(ctx context.Context) {
 		return
 	}
 
-	notifs, events, err := w.svc.loadDeliveryTargets(ctx, rows)
+	notifs, events, err := s.loadDeliveryTargets(ctx, rows)
 	if err != nil {
 		logx.WithContext(ctx).Errorf("预取投递对象失败: %v", err)
 		return
@@ -91,12 +68,12 @@ func (w *DeliveryWorker) drain(ctx context.Context) {
 		notif := notifs[row.NotificationId]
 		if notif == nil {
 			// 条目已被撤回或删除，这条投递不该再发
-			w.finishCancelled(ctx, row, "条目已删除")
+			s.finishCancelled(ctx, row, "条目已删除")
 			continue
 		}
-		if err := w.process(ctx, row, notif, events[notif.EventId]); err != nil {
+		if err := s.process(ctx, row, notif, events[notif.EventId]); err != nil {
 			// 基础设施错误：保持待发送，下次循环再试
-			w.retryLater(ctx, row, err)
+			s.retryLater(ctx, row, err)
 		}
 	}
 }
@@ -127,31 +104,34 @@ func (s *Service) loadDeliveryTargets(ctx context.Context, rows []*model.TNotifi
 }
 
 // process 发送一条投递。返回错误表示值得重试的基础设施问题。
-func (w *DeliveryWorker) process(ctx context.Context, d *model.TNotificationDelivery, notif *model.TNotification, ev *model.TNotificationEvent) error {
+//
+// 邮件是 at-least-once：发送成功但 finish 回写失败时，租约到期后会再发一次。
+// 邮件通道无法做到精确一次，重复次数由 deliveryMaxAttempts 兜住。
+func (s *Service) process(ctx context.Context, d *model.TNotificationDelivery, notif *model.TNotification, ev *model.TNotificationEvent) error {
 	if ev == nil {
-		return w.finish(ctx, d, DeliveryCancelled, "事件已删除")
+		return s.finish(ctx, d, DeliveryCancelled, "事件已删除")
 	}
 	if undeliverable(ev.Status) {
-		return w.finish(ctx, d, DeliveryCancelled, "事件已终止")
+		return s.finish(ctx, d, DeliveryCancelled, "事件已终止")
 	}
 
 	scene, ok := notify.Lookup(notif.Scene)
 	if !ok {
-		return w.finish(ctx, d, DeliveryCancelled, "未知场景")
+		return s.finish(ctx, d, DeliveryCancelled, "未知场景")
 	}
 
 	// 发送前复查偏好：记录可能已经排队几分钟，用户在这期间退订
-	allowed, err := w.channelAllowed(ctx, notif.RecipientId, scene, notify.Channel(d.Channel))
+	allowed, err := s.channelAllowed(ctx, notif.RecipientId, scene, notify.Channel(d.Channel))
 	if err != nil {
 		return err
 	}
 	if !allowed {
-		return w.finish(ctx, d, DeliveryCancelled, "用户已退订")
+		return s.finish(ctx, d, DeliveryCancelled, "用户已退订")
 	}
 
-	title, body, err := w.render(ctx, notif, ev)
+	title, body, err := s.render(ctx, notif, ev)
 	if errors.Is(err, errContentGone) {
-		return w.finish(ctx, d, DeliveryCancelled, "内容已删除")
+		return s.finish(ctx, d, DeliveryCancelled, "内容已删除")
 	}
 	if err != nil {
 		return err
@@ -159,23 +139,22 @@ func (w *DeliveryWorker) process(ctx context.Context, d *model.TNotificationDeli
 
 	switch notify.Channel(d.Channel) {
 	case notify.ChannelEmail:
-		link := w.unsubscribeLink(notif.RecipientId, scene, notify.Channel(d.Channel))
-		if err := w.sender.SendEmail(ctx, d.Recipient, title, emailShell(title, body, link)); err != nil {
+		link := s.unsubscribeLink(notif.RecipientId, scene, notify.Channel(d.Channel))
+		if err := s.emailSender.SendEmail(ctx, d.Recipient, title, emailShell(title, body, link)); err != nil {
 			return err
 		}
-		return w.finish(ctx, d, DeliverySent, "")
+		return s.finish(ctx, d, DeliverySent, "")
 	default:
 		// 短信与推送尚未接入：置为取消，避免占着队列反复领取
-		return w.finish(ctx, d, DeliveryCancelled, "渠道未接入")
+		return s.finish(ctx, d, DeliveryCancelled, "渠道未接入")
 	}
 }
 
 // render 渲染正文：公告读内容表，其余按场景与载荷渲染。
-func (w *DeliveryWorker) render(ctx context.Context, notif *model.TNotification, ev *model.TNotificationEvent) (string, string, error) {
-	payload := decodePayload(ev.Payload)
-
+func (s *Service) render(ctx context.Context, notif *model.TNotification, ev *model.TNotificationEvent) (string, string, error) {
+	var ann *model.TAnnouncement
 	if notif.Scene == notify.SceneAnnouncement {
-		row, err := w.svc.announcements.FindById(ctx, payload.AnnouncementID)
+		row, err := s.announcements.FindById(ctx, decodePayload(ev.Payload).AnnouncementID)
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			// 公告已删：撤回路径本应同时回收条目，走到这里说明清理漏了，也不该再发
 			return "", "", errContentGone
@@ -183,22 +162,25 @@ func (w *DeliveryWorker) render(ctx context.Context, notif *model.TNotification,
 		if err != nil {
 			return "", "", err
 		}
-		return row.Title, deref(row.Content), nil
+		ann = row
 	}
 
-	content, _ := notify.Render(notif.Scene, payload, 1, "")
-	return content.Title, content.Body, nil
+	text, ok := renderContent(notif, ev, ann, 1, "")
+	if !ok {
+		return "", "", errContentGone
+	}
+	return text.Title, text.Body, nil
 }
 
 // channelAllowed 复查该渠道是否仍在偏好允许范围内。
 //
 // 强制分组不看偏好：偏好表本不该有它们的行，但脏数据不能拦下公告与账号安全。
-func (w *DeliveryWorker) channelAllowed(ctx context.Context, userID string, scene notify.Scene, ch notify.Channel) (bool, error) {
+func (s *Service) channelAllowed(ctx context.Context, userID string, scene notify.Scene, ch notify.Channel) (bool, error) {
 	if scene.Mandatory {
 		return true, nil
 	}
 
-	rows, err := w.svc.prefs.FindAll(ctx,
+	rows, err := s.prefs.FindAll(ctx,
 		"user_id = ? AND pref_group = ? AND channel IN ?",
 		userID, string(scene.Group), []string{string(notify.ChannelInbox), string(ch)})
 	if err != nil {
@@ -213,7 +195,7 @@ func (w *DeliveryWorker) channelAllowed(ctx context.Context, userID string, scen
 }
 
 // finish 把记录置为终态。
-func (w *DeliveryWorker) finish(ctx context.Context, d *model.TNotificationDelivery, status, cause string) error {
+func (s *Service) finish(ctx context.Context, d *model.TNotificationDelivery, status, cause string) error {
 	fields := map[string]interface{}{
 		"status":        status,
 		"error_msg":     cause,
@@ -222,23 +204,23 @@ func (w *DeliveryWorker) finish(ctx context.Context, d *model.TNotificationDeliv
 	if status == DeliverySent {
 		fields["sent_at"] = time.Now()
 	}
-	_, err := w.svc.deliveries.UpdateFields(ctx, fields, "id = ?", d.Id)
+	_, err := s.deliveries.UpdateFields(ctx, fields, "id = ?", d.Id)
 	return err
 }
 
 // finishCancelled 把投递置为取消终态。
 //
 // 回写失败只记日志：记录仍是待发送，下一次领取会再走一遍同样的判断。
-func (w *DeliveryWorker) finishCancelled(ctx context.Context, d *model.TNotificationDelivery, cause string) {
-	if err := w.finish(ctx, d, DeliveryCancelled, cause); err != nil {
+func (s *Service) finishCancelled(ctx context.Context, d *model.TNotificationDelivery, cause string) {
+	if err := s.finish(ctx, d, DeliveryCancelled, cause); err != nil {
 		logx.WithContext(ctx).Errorf("取消投递 %d 失败: %v", d.Id, err)
 	}
 }
 
 // retryLater 记录失败原因并按指数退避安排下一次；超过上限置为失败终态。
-func (w *DeliveryWorker) retryLater(ctx context.Context, d *model.TNotificationDelivery, cause error) {
+func (s *Service) retryLater(ctx context.Context, d *model.TNotificationDelivery, cause error) {
 	if d.Attempts >= deliveryMaxAttempts {
-		if err := w.finish(ctx, d, DeliveryFailed, cause.Error()); err != nil {
+		if err := s.finish(ctx, d, DeliveryFailed, cause.Error()); err != nil {
 			logx.WithContext(ctx).Errorf("投递 %d 置为失败终态失败: %v", d.Id, err)
 		}
 		return
@@ -249,7 +231,7 @@ func (w *DeliveryWorker) retryLater(ctx context.Context, d *model.TNotificationD
 		attempt = 1
 	}
 	backoff := deliveryBaseBackoff << (attempt - 1)
-	if _, err := w.svc.deliveries.UpdateFields(ctx, map[string]interface{}{
+	if _, err := s.deliveries.UpdateFields(ctx, map[string]interface{}{
 		"status":        DeliveryPending,
 		"error_msg":     cause.Error(),
 		"next_retry_at": time.Now().Add(backoff),
@@ -316,19 +298,19 @@ const unsubscribeTokenTTL = 30 * 24 * time.Hour
 //
 // 强制分组不签发：它们的邮件里根本不该出现退订入口。密钥或站点地址缺失时返回空，
 // 由调用方决定不渲染——拼一个点不开的链接比没有链接更糟。
-func (w *DeliveryWorker) unsubscribeLink(userID string, scene notify.Scene, ch notify.Channel) string {
+func (s *Service) unsubscribeLink(userID string, scene notify.Scene, ch notify.Channel) string {
 	// 密钥是否可用交给 SignUnsubscribe 裁决，这里只判断链接前缀
-	if scene.Mandatory || w.svc.siteURL == "" {
+	if scene.Mandatory || s.siteURL == "" {
 		return ""
 	}
 
-	token, err := notify.SignUnsubscribe(w.svc.unsubscribeSecret, userID, scene.Group, ch,
+	token, err := notify.SignUnsubscribe(s.unsubscribeSecret, userID, scene.Group, ch,
 		time.Now().Add(unsubscribeTokenTTL))
 	if err != nil {
 		return ""
 	}
 	return fmt.Sprintf("%s/unsubscribe?token=%s",
-		strings.TrimRight(w.svc.siteURL, "/"), url.QueryEscape(token))
+		strings.TrimRight(s.siteURL, "/"), url.QueryEscape(token))
 }
 
 // emailShell 给正文套一层最简外壳，保持站内、邮件共用同一套文本。

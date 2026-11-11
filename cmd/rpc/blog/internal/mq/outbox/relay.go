@@ -26,6 +26,9 @@ const (
 	defaultResetEvery   = time.Minute
 )
 
+// RelayTaskName 任务名，周期日志、panic 恢复与 Runner 共用。
+const RelayTaskName = "mq:outbox-relay"
+
 // Metrics 记录 outbox 积压状态，由调用方接入 Prometheus 等。
 type Metrics interface {
 	OutboxStats(pending, dead int64, oldestAge time.Duration)
@@ -145,7 +148,7 @@ func (r *Relay) loop() {
 		case <-r.ctx.Done():
 			return
 		case <-ticker.C:
-			job.Guard("outbox-relay", r.tick)
+			job.Guard(RelayTaskName, r.tick)
 		}
 	}
 }

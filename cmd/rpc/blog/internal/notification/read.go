@@ -2,7 +2,6 @@ package notification
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -231,7 +230,10 @@ func (s *Service) loadAnnouncements(ctx context.Context, entries map[int64]*mode
 // project 渲染一个分组：公告取内容表，其余取事件载荷。
 func project(entry *model.TNotification, ev *model.TNotificationEvent, announcements map[int64]*model.TAnnouncement, count, unreadCount int64, latestAt time.Time, lang string) InboxGroup {
 	payload := decodePayload(ev.Payload)
-	title, body, link, level := renderContent(entry, ev, announcements, count, lang)
+	text, ok := renderContent(entry, ev, announcements[payload.AnnouncementID], count, lang)
+	if !ok {
+		text = announcementOffline()
+	}
 
 	// 公告的载荷只存内容引用，展示「谁发的」要取发布人
 	actor := payload.ActorName
@@ -244,33 +246,15 @@ func project(entry *model.TNotification, ev *model.TNotificationEvent, announcem
 	return InboxGroup{
 		GroupKey:        entry.GroupKey,
 		Scene:           entry.Scene,
-		Title:           title,
-		Content:         body,
-		Link:            link,
-		Level:           level,
+		Title:           text.Title,
+		Content:         text.Body,
+		Link:            text.Link,
+		Level:           text.Level,
 		ActorCount:      count,
 		LatestActorName: actor,
 		LatestAt:        latestAt.Unix(),
 		Unread:          unreadCount > 0,
 	}
-}
-
-// renderContent 渲染展示文本：公告读内容表，其余按场景与载荷渲染。
-func renderContent(entry *model.TNotification, ev *model.TNotificationEvent, announcements map[int64]*model.TAnnouncement, count int64, lang string) (title, body, link, level string) {
-	payload := decodePayload(ev.Payload)
-
-	if entry.Scene == notify.SceneAnnouncement {
-		if row := announcements[payload.AnnouncementID]; row != nil {
-			return row.Title, deref(row.Content), "", row.Level
-		}
-		return "公告已下线", "", "", string(notify.LevelInfo)
-	}
-
-	rendered, _ := notify.Render(entry.Scene, payload, count, lang)
-	if sc, ok := notify.Lookup(entry.Scene); ok {
-		level = string(sc.Level)
-	}
-	return rendered.Title, rendered.Body, rendered.Link, level
 }
 
 // Item 是条目级视图：管理端排障用，含单条已读时间与原始标识。
@@ -328,38 +312,26 @@ func (s *Service) ListItems(ctx context.Context, recipientID string, page, size 
 		if ev == nil {
 			continue
 		}
-		title, body, link, _ := renderContent(entry, ev, announcements, 1, lang)
+		payload := decodePayload(ev.Payload)
+		text, ok := renderContent(entry, ev, announcements[payload.AnnouncementID], 1, lang)
+		if !ok {
+			text = announcementOffline()
+		}
 		out = append(out, Item{
 			ID:          entry.Id,
 			EventID:     entry.EventId,
 			RecipientID: entry.RecipientId,
 			Scene:       entry.Scene,
 			ActorID:     ev.ActorId,
-			ActorName:   decodePayload(ev.Payload).ActorName,
+			ActorName:   payload.ActorName,
 			ObjectType:  entry.ObjectType,
 			ObjectID:    entry.ObjectId,
-			Title:       title,
-			Content:     body,
-			Link:        link,
+			Title:       text.Title,
+			Content:     text.Body,
+			Link:        text.Link,
 			ReadAt:      entry.ReadAt,
 			CreatedAt:   entry.CreatedAt,
 		})
 	}
 	return out, total, nil
-}
-
-func decodePayload(raw *string) notify.Payload {
-	var p notify.Payload
-	if raw == nil || *raw == "" {
-		return p
-	}
-	_ = json.Unmarshal([]byte(*raw), &p)
-	return p
-}
-
-func deref(v *string) string {
-	if v == nil {
-		return ""
-	}
-	return *v
 }

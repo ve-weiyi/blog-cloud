@@ -11,7 +11,7 @@ import (
 	"github.com/ve-weiyi/blog-cloud/model"
 )
 
-func newTestLikeModel(t *testing.T) (model.TLikeModel, sqlmock.Sqlmock) {
+func newTestLikeModel(t *testing.T) (model.TLikeModelExt, sqlmock.Sqlmock) {
 	t.Helper()
 
 	sqlDB, mock, err := sqlmock.New()
@@ -27,7 +27,7 @@ func newTestLikeModel(t *testing.T) (model.TLikeModel, sqlmock.Sqlmock) {
 	if err != nil {
 		t.Fatalf("gorm.Open: %v", err)
 	}
-	return model.NewTLikeModel(db), mock
+	return model.NewTLikeModelExt(db), mock
 }
 
 func TestTLikeModelLikeReportsChangeFromAffectedRows(t *testing.T) {

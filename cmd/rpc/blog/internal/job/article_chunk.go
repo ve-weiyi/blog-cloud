@@ -39,14 +39,17 @@ func NewArticleChunkIndexer(db *gorm.DB, rdb *redis.Client) *ArticleChunkIndexer
 	return &ArticleChunkIndexer{db: db, rdb: rdb}
 }
 
+// articleChunkTaskName 任务名，周期日志与 Runner 共用。
+const articleChunkTaskName = "index:article-chunk"
+
 // Task 返回可注册到 Runner 的后台任务。
 func (j *ArticleChunkIndexer) Task() Task {
-	periodic := NewPeriodic("article-chunk", articleChunkInterval, articleChunkFirstDelay, func(ctx context.Context) {
+	periodic := NewPeriodic(articleChunkTaskName, articleChunkInterval, articleChunkFirstDelay, func(ctx context.Context) {
 		if err := j.RunOnce(ctx); err != nil {
 			logx.WithContext(ctx).Errorf("文章分块重建失败: %v", err)
 		}
 	})
-	return Task{Name: "article-chunk", Start: periodic.Start, Stop: periodic.Stop}
+	return Task{Name: articleChunkTaskName, Start: periodic.Start, Stop: periodic.Stop}
 }
 
 // RunOnce 处理一批增量文章并清理孤儿分块。

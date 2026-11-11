@@ -9,16 +9,10 @@ import (
 	"github.com/zeromicro/go-zero/core/logx"
 	"gorm.io/gorm"
 
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/job"
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 )
 
 const (
-	// retentionInterval 清理周期。
-	retentionInterval = 24 * time.Hour
-	// retentionFirstDelay 启动后的首轮延迟：既不与启动流量抢资源，也保证
-	// 频繁重启的进程仍能执行清理。
-	retentionFirstDelay = 5 * time.Minute
 	// retentionBatch 每批删除的条目数。条目与其投递在同一事务内删除。
 	retentionBatch = 500
 	// retentionMaxRounds 单场景单轮最多处理的批数，避免首次执行长时间占用数据库。
@@ -27,60 +21,10 @@ const (
 	retentionEventAge = 7 * 24 * time.Hour
 )
 
-// RetentionWorker 按场景保留期清理收件箱条目与终态事件。
+// RunRetention 按场景保留期清理收件箱条目与终态事件。
 //
 // 保留期由场景目录声明：已读先于未读清理，未读的保留期更长。清理必须走
 // (scene, read_at, created_at) 索引并分批执行，否则表越大锁越久。
-type RetentionWorker struct {
-	svc  *Service
-	loop *job.Periodic
-}
-
-// NewRetentionWorker 创建保留期清理任务。
-func NewRetentionWorker(svc *Service, interval time.Duration) *RetentionWorker {
-	if interval <= 0 {
-		interval = retentionInterval
-	}
-	w := &RetentionWorker{svc: svc}
-	w.loop = job.NewPeriodic("notify-retention", interval, retentionFirstDelay, func(ctx context.Context) {
-		// 清理必须单活：多副本并发删同一批只会互相等锁
-		release, ok, err := job.AcquireLock(ctx, w.svc.db, "blog:notify:retention")
-		if err != nil {
-			logx.WithContext(ctx).Errorf("通知保留清理：获取任务锁失败: %v", err)
-			return
-		}
-		if !ok {
-			return
-		}
-		defer release()
-
-		entries, events, err := w.svc.RunRetention(ctx, time.Now(), retentionBatch)
-		if err != nil {
-			logx.WithContext(ctx).Errorf("通知保留清理失败: %v", err)
-			return
-		}
-		if entries > 0 || events > 0 {
-			logx.WithContext(ctx).Infof("通知保留清理：条目 %d 条、事件 %d 条", entries, events)
-		}
-	})
-	return w
-}
-
-// Start 启动后台循环；重复调用无副作用。首轮在启动 5 分钟后执行，
-// 之后按 interval 重复；清理按批推进且幂等，重启触发的额外一轮不会放大副作用。
-func (w *RetentionWorker) Start() {
-	w.loop.Start()
-}
-
-// Stop 停止循环并等待在途批次结束；nil 安全。
-func (w *RetentionWorker) Stop(ctx context.Context) {
-	if w == nil || w.loop == nil {
-		return
-	}
-	w.loop.Stop(ctx)
-}
-
-// RunRetention 执行一轮清理，返回删除的条目数与事件数。
 func (s *Service) RunRetention(ctx context.Context, now time.Time, batch int) (int64, int64, error) {
 	return s.runRetention(ctx, now, batch, notify.All())
 }

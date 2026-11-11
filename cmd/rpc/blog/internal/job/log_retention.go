@@ -12,6 +12,8 @@ import (
 )
 
 const (
+	// logRetentionTaskName 任务名，周期日志与 Runner 共用。
+	logRetentionTaskName = "sys:log-retention"
 	// logRetentionInterval 清理周期。
 	logRetentionInterval = 24 * time.Hour
 	// logRetentionFirstDelay 启动后的首轮延迟，避开启动流量。
@@ -45,7 +47,7 @@ func NewLogRetention(db *gorm.DB, interval time.Duration) *LogRetention {
 		interval = logRetentionInterval
 	}
 	r := &LogRetention{db: db}
-	r.loop = NewPeriodic("log-retention", interval, logRetentionFirstDelay, func(ctx context.Context) {
+	r.loop = NewPeriodic(logRetentionTaskName, interval, logRetentionFirstDelay, func(ctx context.Context) {
 		// 多副本时只让一个实例删，避免同一批行互相等锁
 		release, ok, err := AcquireLock(ctx, db, "blog:log-retention")
 		if err != nil {
@@ -80,6 +82,11 @@ func (r *LogRetention) Stop(ctx context.Context) {
 		return
 	}
 	r.loop.Stop(ctx)
+}
+
+// Task 返回可注册到 Runner 的后台任务。
+func (r *LogRetention) Task() Task {
+	return Task{Name: logRetentionTaskName, Start: r.Start, Stop: r.Stop}
 }
 
 // RunOnce 按策略清理一轮，返回删除的总行数。

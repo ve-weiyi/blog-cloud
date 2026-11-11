@@ -9,7 +9,6 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq"
 	"github.com/ve-weiyi/blog-cloud/infra/domain/notify"
 	"github.com/ve-weiyi/blog-cloud/model"
 )
@@ -102,11 +101,7 @@ func (s *Service) Fanout(ctx context.Context, eventID int64) error {
 		if exhausted {
 			return nil
 		}
-		msg, err := mq.FanoutMessage.Message(&mq.NotificationFanoutEvent{EventID: eventID})
-		if err != nil {
-			return fmt.Errorf("notification: build fanout wakeup: %w", err)
-		}
-		if err := s.outbox.Enqueue(ctx, tx, msg); err != nil {
+		if err := s.outbox.EnqueueFanout(ctx, tx, eventID); err != nil {
 			return fmt.Errorf("notification: enqueue fanout wakeup: %w", err)
 		}
 		return nil

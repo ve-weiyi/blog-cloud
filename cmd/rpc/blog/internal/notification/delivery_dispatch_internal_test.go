@@ -25,7 +25,9 @@ func newWorkerDeps(t *testing.T) (*Service, sqlmock.Sqlmock, *recordingSender) {
 	t.Helper()
 
 	svc, mock := newNotifyService(t, nil)
-	return svc, mock, &recordingSender{}
+	sender := &recordingSender{}
+	svc.emailSender = sender
+	return svc, mock, sender
 }
 
 func pendingDelivery() *model.TNotificationDelivery {
@@ -73,8 +75,7 @@ func TestProcess_EventDoneIsDeliverable(t *testing.T) {
 	expectNoPreference(mock)
 	expectStatusUpdate(mock)
 
-	worker := NewDeliveryWorker(svc, sender, 0)
-	if err := worker.process(context.Background(), pendingDelivery(), pendingNotif(), eventOf(StatusDone)); err != nil {
+	if err := svc.process(context.Background(), pendingDelivery(), pendingNotif(), eventOf(StatusDone)); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if sender.sent != 1 {
@@ -91,8 +92,7 @@ func TestProcess_EventTerminatedIsCancelled(t *testing.T) {
 	// 已终止：不查偏好、直接置取消
 	expectStatusUpdate(mock)
 
-	worker := NewDeliveryWorker(svc, sender, 0)
-	if err := worker.process(context.Background(), pendingDelivery(), pendingNotif(), eventOf(StatusTerminated)); err != nil {
+	if err := svc.process(context.Background(), pendingDelivery(), pendingNotif(), eventOf(StatusTerminated)); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if sender.sent != 0 {
@@ -112,8 +112,7 @@ func TestProcess_AnnouncementGoneIsCancelled(t *testing.T) {
 		WillReturnRows(sqlmock.NewRows([]string{"id", "title"}))
 	expectStatusUpdate(mock)
 
-	worker := NewDeliveryWorker(svc, sender, 0)
-	if err := worker.process(context.Background(), pendingDelivery(), notif, ev); err != nil {
+	if err := svc.process(context.Background(), pendingDelivery(), notif, ev); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if sender.sent != 0 {
@@ -134,8 +133,7 @@ func TestProcess_MandatoryIgnoresPreference(t *testing.T) {
 	// 没有偏好查询的预期：一旦查询就会因「unexpected call」失败
 	expectStatusUpdate(mock)
 
-	worker := NewDeliveryWorker(svc, sender, 0)
-	if err := worker.process(context.Background(), pendingDelivery(), notif, ev); err != nil {
+	if err := svc.process(context.Background(), pendingDelivery(), notif, ev); err != nil {
 		t.Fatalf("process: %v", err)
 	}
 	if sender.sent != 1 {

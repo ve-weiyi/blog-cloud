@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -9,7 +10,6 @@ import (
 	"time"
 
 	"github.com/zeromicro/go-zero/core/conf"
-	"github.com/zeromicro/go-zero/core/logx"
 	"github.com/zeromicro/go-zero/core/proc"
 	"github.com/zeromicro/go-zero/core/service"
 	"github.com/zeromicro/go-zero/zrpc"
@@ -21,7 +21,7 @@ import (
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq/consumer"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/mq/outbox"
-	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/notification"
+	notifyworker "github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/notification/worker"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/pb/accessrpc"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/pb/airpc"
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/pb/authrpc"
@@ -51,6 +51,7 @@ import (
 	"github.com/ve-weiyi/blog-cloud/cmd/rpc/blog/internal/svc"
 	"github.com/ve-weiyi/blog-cloud/infra/grpc/interceptorx"
 	"github.com/ve-weiyi/blog-cloud/infra/metrics"
+	"github.com/ve-weiyi/vkit/adapter/mqx/event"
 	"github.com/ve-weiyi/vkit/adapter/nacosx"
 )
 
@@ -106,40 +107,15 @@ func main() {
 	// 队列尚未绑定时消息会被 exchange 直接丢弃。
 	// 两者失败都属于「不修就不会好」的部署错误，启动即失败；
 	// broker 抖动由懒连接与 relay 退避重试兜底，不受影响。
-	if !startMQ(svcCtx) {
-		panic("mq: notification subscriptions unavailable")
+	if err := startMQ(svcCtx); err != nil {
+		panic(err)
 	}
 	relay, err := startOutboxRelay(svcCtx)
 	if err != nil {
 		panic(fmt.Errorf("outbox relay: %w", err))
 	}
 
-	jobs := job.New()
-	jobs.Add(job.Task{Name: "outbox-relay", Start: relay.Start, Stop: relay.Stop})
-
-	// 投递表本身是队列：定时领取待发送记录，重试也由它驱动
-	deliveryWorker := notification.NewDeliveryWorker(svcCtx.Notify, svcCtx.NotifyEmailSender(), time.Minute)
-	jobs.Add(job.Task{Name: "notify-delivery", Start: deliveryWorker.Start, Stop: deliveryWorker.Stop})
-
-	// 扇出唤醒可能丢失：补发停在 pending/fanning 的事件，避免通知断在半路
-	reconcileWorker := notification.NewReconcileWorker(svcCtx.Notify, time.Minute)
-	jobs.Add(job.Task{Name: "notify-reconcile", Start: reconcileWorker.Start, Stop: reconcileWorker.Stop})
-
-	// 保留期由场景目录声明，清理按场景分批执行
-	retentionWorker := notification.NewRetentionWorker(svcCtx.Notify, 24*time.Hour)
-	jobs.Add(job.Task{Name: "notify-retention", Start: retentionWorker.Start, Stop: retentionWorker.Stop})
-
-	// 日志表只增不减：按保留窗口分批清理，操作日志保留最久
-	logRetention := job.NewLogRetention(svcCtx.GormDB, 24*time.Hour)
-	jobs.Add(job.Task{Name: "log-retention", Start: logRetention.Start, Stop: logRetention.Stop})
-
-	// UV/PV 由访问日志实时累加，用户指标按天聚合补齐
-	dailyStats := job.NewDailyStats(svcCtx.GormDB)
-	jobs.Add(job.Task{Name: "daily-stats", Start: dailyStats.Start, Stop: dailyStats.Stop})
-
-	// 公开文章切分成检索分块，供 AI 助手使用
-	jobs.Add(job.NewArticleChunkIndexer(svcCtx.GormDB, svcCtx.Redis).Task())
-	jobs.Start()
+	jobs := startJobs(svcCtx, relay)
 
 	stopJobs := func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -212,28 +188,76 @@ func startOutboxRelay(svcCtx *svc.ServiceContext) (*outbox.Relay, error) {
 		outbox.WithMetrics(metrics.NewOutbox())), nil
 }
 
-// startMQ 注册事件处理器并启动通知域与审计域的订阅。
-// 返回通知域订阅是否全部就绪；未就绪时不启动 outbox relay，避免消息被无绑定的 exchange 丢弃。
-func startMQ(svcCtx *svc.ServiceContext) bool {
+// startMQ 注册事件处理器并启动消息订阅。
+//
+// 任一订阅未就绪都返回错误且不启动 outbox relay：没有绑定的 exchange 会静默丢消息。
+func startMQ(svcCtx *svc.ServiceContext) error {
 	router, err := svcCtx.MQ.Runtime.NewRouter()
 	if err != nil {
-		logx.Errorf("[mq] create router: %v", err)
-		return false
+		return fmt.Errorf("mq: create router: %w", err)
 	}
-	if err := consumer.Register(router, svcCtx); err != nil {
+	if err := registerHandlers(router, svcCtx); err != nil {
 		// 注册失败意味着处理器缺失：宁可不启动订阅，也不要让该事件在运行期
 		// 全部按失败策略处理（死信或丢弃）。
-		logx.Errorf("[mq] register handlers: %v", err)
-		return false
+		return fmt.Errorf("mq: register handlers: %w", err)
 	}
 
-	// 任一订阅未就绪都不启动 relay：没有绑定的 exchange 会静默丢消息。
-	allReady := true
+	// 尽力启动全部订阅，非就绪的聚合上报：调用方据此拒绝继续启动。
+	var errs []error
 	for _, spec := range mq.Subscriptions() {
 		if err := svcCtx.MQ.Runtime.Start(router, spec); err != nil {
-			logx.Errorf("[mq] start subscription %s: %v", spec.Group, err)
-			allReady = false
+			errs = append(errs, fmt.Errorf("mq: start subscription %s: %w", spec.Group, err))
 		}
 	}
-	return allReady
+	return errors.Join(errs...)
+}
+
+// registerHandlers 把事件处理器绑定到 routing key。
+//
+// 缺处理器的 routing key 在运行期会按失败策略处理，所以任一注册失败都不启动订阅。
+func registerHandlers(router *event.Router, svcCtx *svc.ServiceContext) error {
+	for _, err := range []error{
+		event.HandleEvent(router, mq.EmailMessage, consumer.NewConsumeEmailMessageLogic(svcCtx).Consume),
+		event.HandleEvent(router, mq.SmsMessage, consumer.NewConsumeSmsMessageLogic(svcCtx).Consume),
+		event.HandleEvent(router, mq.FanoutMessage, consumer.NewConsumeNotificationFanoutLogic(svcCtx).Consume),
+		event.HandleEvent(router, mq.LoginMessage, consumer.NewConsumeLoginLogic(svcCtx).Consume),
+		event.HandleEvent(router, mq.LogoutMessage, consumer.NewConsumeLogoutLogic(svcCtx).Consume),
+	} {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// startJobs 创建、注册并启动后台任务，返回 Runner 供关闭时停止。
+func startJobs(svcCtx *svc.ServiceContext, relay *outbox.Relay) *job.Runner {
+	r := job.New()
+	registerJobs(r, svcCtx, relay)
+	r.Start()
+	return r
+}
+
+// registerJobs 按启动顺序注册后台任务。
+//
+// 顺序有意义：relay 最先注册，Runner 逆序停止时它最后退出，
+// 避免其他任务都停了它还在发布消息。
+func registerJobs(r *job.Runner, svcCtx *svc.ServiceContext, relay *outbox.Relay) {
+	for _, task := range []job.Task{
+		{Name: outbox.RelayTaskName, Start: relay.Start, Stop: relay.Stop},
+		// 投递表本身是队列：定时领取待发送记录，重试也由它驱动
+		notifyworker.NewDeliveryWorker(svcCtx.Notify, time.Minute).Task(),
+		// 扇出唤醒可能丢失：补发停在 pending/fanning 的事件，避免通知断在半路
+		notifyworker.NewReconcileWorker(svcCtx.Notify, svcCtx.GormDB, time.Minute).Task(),
+		// 保留期由场景目录声明，清理按场景分批执行
+		notifyworker.NewRetentionWorker(svcCtx.Notify, svcCtx.GormDB, 24*time.Hour).Task(),
+		// 日志表只增不减：按保留窗口分批清理，操作日志保留最久
+		job.NewLogRetention(svcCtx.GormDB, 24*time.Hour).Task(),
+		// UV/PV 由访问日志实时累加，用户指标按天聚合补齐
+		job.NewDailyStats(svcCtx.GormDB).Task(),
+		// 公开文章切分成检索分块，供 AI 助手使用
+		job.NewArticleChunkIndexer(svcCtx.GormDB, svcCtx.Redis).Task(),
+	} {
+		r.Add(task)
+	}
 }

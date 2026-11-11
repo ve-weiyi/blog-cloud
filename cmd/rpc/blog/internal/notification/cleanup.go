@@ -24,6 +24,9 @@ func (s *Service) TerminateObject(ctx context.Context, tx *gorm.DB, objectType s
 // TerminateTopic 回收主题（文章/说说）及其下评论产生的通知。
 //
 // 主题删了评论还在库里，但读者点进去只会看到 404，所以挂在上面的条目要一并回收。
+//
+// 子查询直接读 t_comment：主题下评论可能上千，先取回再拼 IN 不划算。t_comment.type
+// 与 topic_id 因此成为对评论域的契约依赖，字段变动时必须同步这里。
 func (s *Service) TerminateTopic(ctx context.Context, tx *gorm.DB, topicType string, topicIDs []int64) error {
 	if len(topicIDs) == 0 {
 		return nil
